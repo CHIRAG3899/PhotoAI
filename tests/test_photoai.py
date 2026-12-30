@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from photoai import astro_engine, color_lab, config, image_io, layers, local_ops, mcp_server, orchestrator, picker, pipeline, rawtherapee  # noqa: E402
+from photoai import astro_engine, color_lab, config, image_io, layers, llm_client, local_ops, mcp_server, orchestrator, picker, pipeline, rawtherapee  # noqa: E402
 
 
 class ConfigTests(unittest.TestCase):
@@ -837,6 +837,114 @@ class StressAndEdgeCaseTests(unittest.TestCase):
         with patch.object(color_lab, "_cached_starnet_starless", return_value=ast * 0.5):
             out_ast = color_lab.apply_night_sky_stretch(ast, sky_mask=thin_sky, star_sigma_thr=1.5)
         self.assertTrue(bool(np.all(np.isfinite(out_ast))))
+
+
+class LLMClientTests(unittest.TestCase):
+    def test_resolve_provider_precedence_and_security(self) -> None:
+        with patch.dict("os.environ", {"PHOTOAI_PROVIDER": "openai", "PHOTOAI_MODEL": "gpt-4o", "OPENAI_API_KEY": "sk-test-secret"}, clear=False):
+            spec = llm_client.resolve_provider({"provider": "ollama", "default_model": "gemma4:e4b"})
+            self.assertEqual(spec["provider"], "openai")
+            self.assertEqual(spec["model"], "gpt-4o")
+            self.assertEqual(spec["api_key"], "sk-test-secret")
+            # Explicit arg overrides env
+            sp2 = llm_client.resolve_provider({"provider": "ollama"}, provider="ollama", model="local-m")
+            self.assertEqual(sp2["provider"], "ollama")
+            self.assertEqual(sp2["model"], "local-m")
+
+        with self.assertRaises(ValueError):
+            llm_client.resolve_provider({"provider": "bogus"})
+        with self.assertRaises(ValueError):
+            llm_client.resolve_provider({"provider": "openai", "base_url": "ftp://example.com"})
+        # Refuse plaintext HTTP credential transmission to non-loopback host by default
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-leak", "PHOTOAI_ALLOW_INSECURE_HTTP": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                llm_client.resolve_provider({"provider": "openai", "base_url": "http://api.example.com/v1", "default_model": "m"})
+        # Loopback OpenAI-compat (e.g. LM Studio) works cleanly without an API key
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "", "PHOTOAI_API_KEY": ""}, clear=False):
+            local = llm_client.resolve_provider({"provider": "openai", "base_url": "http://127.0.0.1:1234/v1", "default_model": "qwen-vl"})
+            self.assertTrue(local["is_loopback"])
+            self.assertEqual(local["api_key"], "")
+
+    def test_chat_json_ollama_openai_and_anthropic(self) -> None:
+        class _Resp:
+            def __init__(self, status: int, data: dict[str, object] | None = None, text: str = "") -> None:
+                self.status_code = status
+                self.ok = 200 <= status < 300
+                self._data = data or {}
+                self.text = text
+
+            def json(self) -> dict[str, object]:
+                return self._data
+
+        # 1) Ollama: rejects think -> retries without think cleanly
+        calls_ol: list[dict[str, object]] = []
+
+        def _post_ol(url: str, json: dict[str, object], timeout: int) -> _Resp:
+            calls_ol.append({"url": url, "json": json})
+            if len(calls_ol) == 1:
+                return _Resp(400, text="unknown field: think")
+            return _Resp(200, {"message": {"content": '{"verdict":"PASS"}'}})
+
+        with patch.object(llm_client.requests, "post", side_effect=_post_ol):
+            out_ol = llm_client.chat_json({"provider": "ollama", "ollama_url": "http://127.0.0.1:11434", "default_model": "gemma4:e4b"}, [{"role": "user", "content": "hi", "images": ["AAAA"]}], schema={"type": "object"})
+        self.assertEqual(out_ol, {"verdict": "PASS"})
+        self.assertTrue(str(calls_ol[0]["url"]).endswith("/api/chat"))
+        self.assertNotIn("think", calls_ol[1]["json"])  # type: ignore[operator]
+
+        # 2) OpenAI-compatible: json_schema rejected -> falls back to json_object, sends Bearer + data URI
+        calls_oa: list[dict[str, object]] = []
+
+        def _post_oa(url: str, json: dict[str, object], headers: dict[str, str], timeout: int) -> _Resp:
+            calls_oa.append({"url": url, "json": dict(json), "headers": dict(headers)})
+            if len(calls_oa) == 1:
+                return _Resp(400, text="unknown field: reasoning_effort")
+            if len(calls_oa) == 2:
+                return _Resp(400, text="json_schema response_format not supported")
+            return _Resp(200, {"choices": [{"message": {"content": [{"type": "text", "text": '{"ok": true}'}]}}]})
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-secret-xyz"}, clear=False), patch.object(llm_client.requests, "post", side_effect=_post_oa):
+            out_oa = llm_client.chat_json({"provider": "openai", "base_url": "https://api.example.com/v1", "default_model": "vision-1"}, [{"role": "user", "content": "check", "images": ["BBBB"]}], schema={"type": "object"})
+        self.assertEqual(out_oa, {"ok": True})
+        self.assertEqual(calls_oa[0]["headers"]["Authorization"], "Bearer sk-secret-xyz")  # type: ignore[index]
+        self.assertEqual(calls_oa[0]["json"]["reasoning_effort"], "none")  # type: ignore[index]
+        self.assertNotIn("reasoning_effort", calls_oa[1]["json"])  # type: ignore[operator]
+        self.assertEqual(calls_oa[2]["json"]["response_format"], {"type": "json_object"})  # type: ignore[index]
+        self.assertEqual(calls_oa[0]["json"]["messages"][0]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,BBBB")  # type: ignore[index]
+
+        # Redaction on remote HTTP error (never leaks API key)
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-top-secret-999"}, clear=False), patch.object(llm_client.requests, "post", return_value=_Resp(401, text="bad key sk-top-secret-999")):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_json({"provider": "openai", "base_url": "https://api.example.com/v1", "default_model": "m"}, [{"role": "user", "content": "hi"}], retries=1)
+        self.assertNotIn("sk-top-secret-999", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+        # 3) Anthropic: native /v1/messages, system extracted, base64 image block, fenced JSON parsed
+        calls_an: list[dict[str, object]] = []
+
+        def _post_an(url: str, json: dict[str, object], headers: dict[str, str], timeout: int) -> _Resp:
+            calls_an.append({"url": url, "json": json, "headers": headers})
+            return _Resp(200, {"content": [{"type": "text", "text": '```json\n{"winner":"B"}\n```'}]})
+
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-ant-123"}, clear=False), patch.object(llm_client.requests, "post", side_effect=_post_an):
+            out_an = llm_client.chat_json(
+                {"provider": "anthropic", "default_model": "claude-sonnet-4-20250514"},
+                [{"role": "system", "content": "sys"}, {"role": "user", "content": "pick", "images": ["CCCC"]}],
+                schema={"type": "object"},
+            )
+        self.assertEqual(out_an, {"winner": "B"})
+        self.assertTrue(str(calls_an[0]["url"]).endswith("/v1/messages"))
+        self.assertEqual(calls_an[0]["headers"]["x-api-key"], "sk-ant-123")  # type: ignore[index]
+        self.assertEqual(calls_an[0]["json"]["system"], "sys")  # type: ignore[index]
+        self.assertEqual(calls_an[0]["json"]["messages"][0]["content"][0]["source"]["data"], "CCCC")  # type: ignore[index]
+
+    def test_provider_health_and_env_example(self) -> None:
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}, clear=False):
+            h = llm_client.check_provider_health({"provider": "anthropic", "default_model": "claude-sonnet-4-20250514"})
+            self.assertTrue(h["ready"])
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "", "PHOTOAI_API_KEY": ""}, clear=False):
+            h2 = llm_client.check_provider_health({"provider": "anthropic", "default_model": "claude-sonnet-4-20250514"})
+            self.assertFalse(h2["ready"])
+        self.assertTrue((ROOT / ".env.example").is_file())
 
 
 if __name__ == "__main__":

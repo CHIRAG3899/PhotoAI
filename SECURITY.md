@@ -2,9 +2,11 @@
 
 ## Local-first execution model
 
-PhotoAI runs locally against user-provided image paths, local RAW/astro CLI binaries (invoked with list `argv`, never `shell=True`), and a local Ollama HTTP endpoint (default `http://127.0.0.1:11434`). It does not transmit photos to third-party cloud APIs.
+PhotoAI runs locally against user-provided image paths and local RAW/astro CLI binaries (invoked with list `argv`, never `shell=True`). By default it connects only to a local Ollama endpoint (`http://127.0.0.1:11434`). Cloud/remote model calls happen **only** when you explicitly configure `--provider openai|anthropic` and a remote `--base-url` / API key environment variable.
 
 ## Hardening practices
+
+- API keys are read strictly from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or custom `api_key_env`), never stored in `config.json` or logs, redacted from error strings, and blocked over unencrypted `http://` to non-loopback hosts by default.
 
 - Source RAW/image files are read-only; DNG 1.6 camera-WB patching operates strictly on disposable temporary copies.
 - Output JPEGs are written atomically (`.tmp` then `os.replace`).

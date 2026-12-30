@@ -1,6 +1,6 @@
 # PhotoAI
 
-Local, non-destructive RAW and nightscape editing pipeline combining RawTherapee 5.13, Adobe Standard DCP profiles, linear-light layer masking, StarNet2, Siril 1.4+, and local Ollama vision models. Everything runs locally with no cloud uploads.
+Local, non-destructive RAW and nightscape editing pipeline combining RawTherapee 5.13, Adobe Standard DCP profiles, linear-light layer masking, StarNet2, Siril 1.4+, and **any local or cloud vision model** via standard wire protocols (native Ollama, OpenAI-compatible `/chat/completions`, or Anthropic `/v1/messages`). Defaults to local Ollama (`gemma4:e4b`) with zero cloud uploads unless you opt into a remote endpoint.
 
 ## What it does
 
@@ -34,7 +34,7 @@ RAW / TIFF / JPG / PNG / FITS input
 | --- | --- | --- |
 | **Python 3.11 or 3.12** | Yes | Required by `pyproject.toml` (`>=3.11`). |
 | **[RawTherapee 5.13](https://www.rawtherapee.com/)** | Yes | Headless RAW/raster engine (`rawtherapee-cli`). |
-| **[Ollama](https://ollama.com/)** + `gemma4:e4b` | Yes | Local vision model; verified on an 8 GB VRAM GPU (`100% GPU`). |
+| **Vision model** (`ollama` / `openai` / `anthropic`) | Yes | Defaults to local [Ollama](https://ollama.com/) + `gemma4:e4b` (verified on an 8 GB VRAM GPU), or connect any OpenAI-compatible local/cloud endpoint or Anthropic Claude (see [Connecting local & cloud models](#connecting-local--cloud-models)). |
 | **[Siril 1.4+](https://siril.org/)** | Optional | Multi-frame burst stacking (`stack`) and deep-sky linear stretches. |
 | **[StarNet2 CLI](https://www.starnetastro.com/)** (v2.6+) | Optional | Star/nebula separation for Milky Way and deep-sky workflows. |
 | **`u2netp.onnx`** (Apache-2.0) | Optional | Place at `tools/models/u2netp.onnx` for `kind="semantic"` subject masks (guided masks work without it). |
@@ -102,8 +102,11 @@ To run an end-to-end live check (RawTherapee defaults, ColorLab/LUT roundtrip, S
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `ollama_url` | `http://127.0.0.1:11434` | Local Ollama server base URL. |
-| `default_model` | `gemma4:e4b` | Default Ollama vision tag (override per run with `--model`). |
+| `provider` | `"ollama"` | Wire protocol: `"ollama"`, `"openai"` (OpenAI-compatible), or `"anthropic"`. |
+| `base_url` | `""` | Endpoint URL override (falls back to `ollama_url` for `ollama`, `https://api.openai.com/v1` for `openai`, `https://api.anthropic.com` for `anthropic`). |
+| `api_key_env` | `""` | Environment variable **name** holding the API key (default `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`). Never put raw API keys in `config.json`. |
+| `ollama_url` | `http://127.0.0.1:11434` | Local Ollama server base URL (backward-compatible default). |
+| `default_model` | `gemma4:e4b` | Default vision model name/tag (override per run with `--model`). |
 | `num_ctx` | `8192` | Context window sent to Ollama (`4096`–`8192` recommended on 8 GB VRAM). |
 | `num_predict` | `4096` | Max tokens for structured JSON responses. |
 | `max_steps` | `7` | Step cap for the legacy `edit` tool loop. |
@@ -111,7 +114,48 @@ To run an end-to-end live check (RawTherapee defaults, ColorLab/LUT roundtrip, S
 | `tools.*` | `""` | Optional explicit paths to `rawtherapee_cli`, `siril_cli`, `starnet`. |
 | `guardrails.*` | See [config.example.json](config.example.json) | Clipping and shadow-crush bounds enforced during MCP edits. |
 
+Precedence for model connection settings: **CLI flag → environment variable (`PHOTOAI_PROVIDER`, `PHOTOAI_BASE_URL`, `PHOTOAI_MODEL`, `PHOTOAI_API_KEY_ENV`) → `config.json` → default**. See [.env.example](.env.example) for all variables (export them in your shell; `.env` is gitignored).
+
 Environment variable overrides (`RAWTHERAPEE_CLI`, `STARNET_EXE`, `SIRIL_CLI`) take precedence over `config.json`.
+
+## Connecting local & cloud models
+
+PhotoAI uses one zero-dependency adapter (`photoai/llm_client.py`) supporting three standard APIs:
+
+| Target | `--provider` | `--base-url` | API key env var |
+| --- | --- | --- | --- |
+| **Ollama (native, default)** | `ollama` | `http://127.0.0.1:11434` | *(none)* |
+| **Ollama (OpenAI-compat)** | `openai` | `http://127.0.0.1:11434/v1` | *(none)* |
+| **LM Studio** | `openai` | `http://127.0.0.1:1234/v1` | *(none)* |
+| **llama.cpp (`llama-server`)** | `openai` | `http://127.0.0.1:8080/v1` | *(none)* |
+| **vLLM / LocalAI** | `openai` | `http://127.0.0.1:8000/v1` | *(none or `OPENAI_API_KEY`)* |
+| **OpenAI** | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| **Google Gemini (OpenAI-compat)** | `openai` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` *(via `--api-key-env`)* |
+| **OpenRouter** | `openai` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` *(via `--api-key-env`)* |
+| **Anthropic Claude** | `anthropic` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+
+Examples (PowerShell):
+```powershell
+# Local LM Studio / llama.cpp (no API key required on loopback)
+.\.venv\Scripts\python.exe photoai.py doctor --provider openai --base-url http://127.0.0.1:1234/v1 --model qwen2.5-vl-7b
+.\.venv\Scripts\python.exe photoai.py photo.dng --provider openai --base-url http://127.0.0.1:1234/v1 --model qwen2.5-vl-7b --out-dir out\lmstudio
+
+# Cloud OpenAI
+$env:OPENAI_API_KEY = "your-key"
+.\.venv\Scripts\python.exe photoai.py photo.dng --provider openai --model gpt-4o --out-dir out\cloud
+
+# Cloud Google Gemini (OpenAI-compatible endpoint)
+$env:GEMINI_API_KEY = "your-key"
+.\.venv\Scripts\python.exe photoai.py photo.dng --provider openai `
+  --base-url https://generativelanguage.googleapis.com/v1beta/openai `
+  --api-key-env GEMINI_API_KEY --model gemini-2.5-flash --out-dir out\gemini
+
+# Cloud Anthropic Claude (native Messages API)
+$env:ANTHROPIC_API_KEY = "your-key"
+.\.venv\Scripts\python.exe photoai.py photo.dng --provider anthropic --model claude-sonnet-4-20250514 --out-dir out\claude
+```
+
+*(Security note: remote non-loopback endpoints with an API key require `https://` by default, keys are redacted from error messages, and VRAM `unload_ollama()` only runs for `provider=ollama`.)*
 
 ## Usage
 
@@ -140,7 +184,10 @@ Environment variable overrides (`RAWTHERAPEE_CLI`, `STARNET_EXE`, `SIRIL_CLI`) t
 
 Key `run` flags:
 - `--mode auto|normal|nightscape|deep_sky`
-- `--model <ollama_tag>` (overrides `config.json`)
+- `--provider ollama|openai|anthropic` (wire protocol, default `ollama`)
+- `--base-url <url>` (local/cloud endpoint URL)
+- `--api-key-env <VAR>` (env var name holding the API key)
+- `--model <tag_or_id>` (overrides `config.json`)
 - `--styles <1..9>` (normal mode variants, default `5`)
 - `--best-of <N>` (proxy candidates; default `3` astro, `1` normal)
 - `--prompt "<text>"` (passed verbatim to diagnosis, style planning, and verifier)

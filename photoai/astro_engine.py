@@ -136,7 +136,10 @@ def run_starnet_stretch(
     exe = find_exe(cfg, "starnet", "STARNET_EXE", default_tool_paths("starnet"))
     if not exe:
         raise RuntimeError("starnet2.exe not found.")
-    unload_ollama(cfg.get("ollama_url", "http://localhost:11434"))
+    from .llm_client import resolve_provider
+
+    if resolve_provider(cfg)["provider"] == "ollama":
+        unload_ollama(cfg.get("ollama_url", "http://localhost:11434"))
 
     work_img = _subtract_linear_pedestal(img01)[0] if is_linear else img01
 

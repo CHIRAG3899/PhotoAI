@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
-import requests
 from astropy.io import fits
 from PIL import Image, ImageDraw
 
@@ -42,6 +41,7 @@ from .color_lab import (
     apply_wb_adjust,
 )
 from .config import default_tool_paths, find_exe, load_config
+from .llm_client import apply_provider_overrides, chat_json, resolve_provider
 from .image_io import (
     build_sky_mask,
     detect_mode,
@@ -223,34 +223,22 @@ def _ollama_json(
     temperature: float = 0.25,
     num_predict: int = 1200,
     timeout: int = 120,
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    last_exc: Optional[Exception] = None
-    for attempt in range(3):
-        try:
-            r = requests.post(
-                f"{ollama_url.rstrip('/')}/api/chat",
-                json={
-                    "model": model,
-                    "stream": False,
-                    "think": False,
-                    "keep_alive": "30m",
-                    "format": "json",
-                    "options": {"temperature": temperature, "num_predict": num_predict},
-                    "messages": [{"role": "user", "content": prompt, "images": images_b64}],
-                },
-                timeout=timeout,
-            )
-            r.raise_for_status()
-            msg = r.json().get("message") or {}
-            txt = msg.get("content") or msg.get("thinking") or ""
-            m = re.search(r"\{[\s\S]*\}", txt)
-            if not m:
-                raise RuntimeError(f"Non-JSON from {model}: {txt[:200]!r}")
-            return json.loads(m.group(0))
-        except Exception as exc:
-            last_exc = exc
-            time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Ollama JSON failed after 3 attempts ({model}): {last_exc}")
+    eff_cfg = dict(cfg) if cfg is not None else {"provider": "ollama", "ollama_url": ollama_url}
+    if eff_cfg.get("provider", "ollama") == "ollama" and ollama_url and not eff_cfg.get("base_url"):
+        eff_cfg["ollama_url"] = ollama_url
+    return chat_json(
+        eff_cfg,
+        [{"role": "user", "content": prompt, "images": images_b64}],
+        model=model,
+        schema=None,
+        temperature=temperature,
+        num_predict=num_predict,
+        timeout=timeout,
+        retries=3,
+        keep_alive="30m",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +536,7 @@ def diagnose_image(
     model: str,
     zones: Optional[Dict[str, Any]] = None,
     user_prompt: str = "",
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     is_astro = mode in {"nightscape", "deep_sky"}
     strip = _make_review_strip(proxy01)
@@ -587,7 +576,7 @@ def diagnose_image(
         '"clarity_strength":"low|med","layers":[]}'
     )
     try:
-        d = _ollama_json(ollama_url, model, prompt, images, temperature=0.15, num_predict=700)
+        d = _ollama_json(ollama_url, model, prompt, images, temperature=0.15, num_predict=700, cfg=cfg)
         if not isinstance(d, dict):
             raise ValueError("Non-dict JSON diagnosis")
     except Exception:
@@ -731,6 +720,7 @@ def review_pass(
     ollama_url: str,
     model: str,
     mask01: Optional[np.ndarray] = None,
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     strip = _make_review_strip(after01, before01=before01)
     images = [_img_to_b64(strip, 960)]
@@ -747,7 +737,7 @@ def review_pass(
         'Return STRICT JSON ONLY: {"verdict":"PASS","reason":"1 short sentence"}'
     )
     try:
-        out_qa = _ollama_json(ollama_url, model, prompt, images, temperature=0.1, num_predict=220)
+        out_qa = _ollama_json(ollama_url, model, prompt, images, temperature=0.1, num_predict=220, cfg=cfg)
         return out_qa if isinstance(out_qa, dict) else {"verdict": "PASS", "reason": "qa_non_dict"}
     except Exception:
         return {"verdict": "PASS", "reason": "qa_fallback"}
@@ -836,6 +826,7 @@ def plan_unique_styles(
     n_styles: int,
     recent_titles: Deque[str],
     user_prompt: str = "",
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     banned_list = list(recent_titles)[-25:]
     b64 = _img_to_b64(approved_proxy, 768, quality=85)
@@ -861,7 +852,7 @@ def plan_unique_styles(
             '"shadow_hue":215,"shadow_sat":0.02,"hi_hue":40,"hi_sat":0.02,"vignette":0.03,'
             '"monochrome":false,"bw_filter":"neutral"}]}'
         )
-        data = _ollama_json(ollama_url, model, prompt, [b64], temperature=0.85 if attempt == 0 else 0.65, num_predict=3200)
+        data = _ollama_json(ollama_url, model, prompt, [b64], temperature=0.85 if attempt == 0 else 0.65, num_predict=3200, cfg=cfg)
         raw_styles = [st for st in (data.get("styles") or []) if isinstance(st, dict)][:n_styles] if isinstance(data, dict) else []
         styles = [_sanitize_style(st, idx=i + 1) for i, st in enumerate(raw_styles)]
         if len(styles) < (3 if attempt < 2 else 2):
@@ -972,7 +963,7 @@ def run_photo_pipeline(
     output_dir: str | Path,
     *,
     mode: str = "auto",
-    model: str = "gemma4:e4b",
+    model: Optional[str] = None,
     n_styles: int = 5,
     is_stack: bool = False,
     final_only: bool = True,
@@ -983,10 +974,16 @@ def run_photo_pipeline(
     recent_titles: Optional[Deque[str]] = None,
     hist_path: Optional[Path] = None,
     cfg: Optional[Dict[str, Any]] = None,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key_env: Optional[str] = None,
 ) -> Dict[str, Any]:
-    cfg = cfg or load_config()
+    cfg = apply_provider_overrides(cfg or load_config(), provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)
+    prov_spec = resolve_provider(cfg)
+    prov_name = prov_spec["provider"]
+    eff_model = prov_spec["model"]
+    ollama_url = prov_spec["base_url"]
     rt_cli = _find_rt(cfg)
-    ollama_url = cfg.get("ollama_url", "http://127.0.0.1:11434")
     src = Path(src_path).resolve()
     dest = Path(output_dir).resolve()
     dest.mkdir(parents=True, exist_ok=True)
@@ -1008,7 +1005,7 @@ def run_photo_pipeline(
     t_s = time.time()
     diag = diagnose_image(
         before_proxy, m0, raw_noise, base_params, eff_mode, is_stack,
-        ollama_url, model, zones=zones0, user_prompt=user_prompt,
+        ollama_url, eff_model, zones=zones0, user_prompt=user_prompt, cfg=cfg,
     )
     stage_s["diag_vlm"] = round(time.time() - t_s, 2)
     chosen = list(diag["passes"])
@@ -1039,7 +1036,7 @@ def run_photo_pipeline(
     stage_s["proxy_apply"] = round(time.time() - t_s, 2)
 
     t_s = time.time()
-    qa = review_pass(before_proxy, after_proxy, chosen + layer_names, m_after, eff_mode, ollama_url, model, mask01=layer_mask if active_layers else None)
+    qa = review_pass(before_proxy, after_proxy, chosen + layer_names, m_after, eff_mode, ollama_url, eff_model, mask01=layer_mask if active_layers else None, cfg=cfg)
     stage_s["qa_vlm"] = round(time.time() - t_s, 2)
     verdict = str(qa.get("verdict") or "PASS").upper()
     qa_actions = [f"round1:{verdict} ({qa.get('reason','')})"]
@@ -1091,7 +1088,7 @@ def run_photo_pipeline(
             after_proxy, layer_mask, proxy_sky_mask, _ = apply_layer_stack(rt_after_proxy, active_layers, sky_mask=proxy_sky_mask)
             m_after = _measure_metrics(after_proxy)
             layer_names = [l["name"] for l in active_layers]
-            qa2 = review_pass(before_proxy, after_proxy, chosen + layer_names, m_after, eff_mode, ollama_url, model, mask01=layer_mask if active_layers else None)
+            qa2 = review_pass(before_proxy, after_proxy, chosen + layer_names, m_after, eff_mode, ollama_url, eff_model, mask01=layer_mask if active_layers else None, cfg=cfg)
             v2 = str(qa2.get("verdict") or "PASS").upper()
             qa_actions.append(f"round2:{v2} ({qa2.get('reason','')})")
             if v2 == "REVERT":
@@ -1114,8 +1111,9 @@ def run_photo_pipeline(
         bn = run_best_of_n(
             rt_after_proxy, active_layers, eff_mode, eff_best_of,
             is_noisy=is_noisy, sky_mask=proxy_sky_mask,
-            measure_fn=_measure_metrics, b64_fn=_img_to_b64, ollama_json_fn=_ollama_json,
-            ollama_url=ollama_url, model=model, user_prompt=user_prompt,
+            measure_fn=_measure_metrics, b64_fn=_img_to_b64,
+            ollama_json_fn=lambda url, mdl, prm, imgs, **kw: _ollama_json(url, mdl, prm, imgs, cfg=cfg, **kw),
+            ollama_url=ollama_url, model=eff_model, user_prompt=user_prompt,
         )
         win_spec = bn["spec"]
         active_layers = list(win_spec.get("layers") or [])
@@ -1180,7 +1178,7 @@ def run_photo_pipeline(
         full_metrics = _measure_metrics(full_img)
         if save_recipes:
             recipe_path_out = _write_recipe_sidecar(recipe_base_dir / f"{src.stem}_recipe.json", {
-                "version": 1, "source": str(src), "mode": eff_mode, "model": model,
+                "version": 1, "source": str(src), "mode": eff_mode, "provider": prov_name, "model": eff_model,
                 "is_stack": bool(is_stack), "rt_params": cur_params,
                 "use_sky_restore": bool(use_sky_restore), "chroma_sigma": chroma_sig,
                 "luma_micro_sigma": luma_sig, "active_layers": active_layers,
@@ -1209,7 +1207,7 @@ def run_photo_pipeline(
         fut_render = pool.submit(_render_full_bundle)
         fut_styles = pool.submit(
             plan_unique_styles, after_proxy, m_after,
-            str(diag.get("scene") or "photo"), src.name, ollama_url, model, n_styles, recent_titles, user_prompt,
+            str(diag.get("scene") or "photo"), src.name, ollama_url, eff_model, n_styles, recent_titles, user_prompt, cfg,
         )
         full_img, _trails, rt_dt, ly_dt = fut_render.result()
         styles = fut_styles.result()
@@ -1235,7 +1233,7 @@ def run_photo_pipeline(
         recent_titles.append(st["title"])
     if save_recipes:
         recipe_path_out = _write_recipe_sidecar(recipe_base_dir / f"{src.stem}_recipe.json", {
-            "version": 1, "source": str(src), "mode": eff_mode, "model": model,
+            "version": 1, "source": str(src), "mode": eff_mode, "provider": prov_name, "model": eff_model,
             "scene": diag.get("scene"), "is_stack": bool(is_stack),
             "rt_params": cur_params, "active_layers": active_layers,
             "candidate_post_ev": float(win_spec.get("post_ev") or 0.0),
@@ -1260,7 +1258,7 @@ def run_pipeline(
     output_dir: str,
     *,
     mode: str = "auto",
-    model: str = "gemma4:e4b",
+    model: Optional[str] = None,
     n_styles: int = 5,
     is_stack: bool = False,
     final_only: bool = True,
@@ -1270,8 +1268,13 @@ def run_pipeline(
     user_prompt: str = "",
     limit: Optional[int] = None,
     resume: bool = True,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key_env: Optional[str] = None,
 ) -> Dict[str, Any]:
-    cfg = load_config()
+    cfg = apply_provider_overrides(load_config(), provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)
+    prov_spec = resolve_provider(cfg)
+    eff_model = prov_spec["model"]
     p = Path(input_path).resolve()
     dest = Path(output_dir).resolve()
     n_styles = max(1, min(9, int(n_styles)))
@@ -1280,7 +1283,7 @@ def run_pipeline(
 
     if p.is_file():
         return run_photo_pipeline(
-            p, dest, mode=mode, model=model, n_styles=n_styles, is_stack=is_stack,
+            p, dest, mode=mode, model=eff_model, n_styles=n_styles, is_stack=is_stack,
             final_only=final_only, save_recipes=save_recipes, recipe_dir=recipe_dir,
             best_of=best_of, user_prompt=user_prompt,
             recent_titles=recent, hist_path=hist_path, cfg=cfg,
@@ -1324,7 +1327,7 @@ def run_pipeline(
                     repaired += 1
         try:
             res = run_photo_pipeline(
-                f, dest, mode=eff, model=model, n_styles=n_styles, is_stack=is_stack,
+                f, dest, mode=eff, model=eff_model, n_styles=n_styles, is_stack=is_stack,
                 final_only=final_only, save_recipes=save_recipes, recipe_dir=recipe_dir,
                 best_of=best_of, user_prompt=user_prompt,
                 recent_titles=recent, hist_path=hist_path, cfg=cfg,
@@ -1332,6 +1335,7 @@ def run_pipeline(
             results.append(res)
             _emit_run_event({
                 "run_id": run_id, "entry_point": entry_point, "status": "ok",
+                "provider": prov_spec["provider"], "model": eff_model,
                 "file": f.name, "mode": eff, "total_s": res["elapsed_s"],
                 "stage_s": res.get("stage_s"), "passes": res["passes"],
                 "layers": res.get("layers", []), "qa": res.get("qa_actions", []),

@@ -64,7 +64,9 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def check_environment(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Inspect external tools, optional models, Adobe DCP profiles, and Ollama reachability."""
+    """Inspect external tools, optional models, Adobe DCP profiles, and configured LLM provider."""
+    from .llm_client import check_provider_health
+
     cfg = cfg or load_config()
     tools_spec = [
         ("rawtherapee_cli", "RAWTHERAPEE_CLI", True),
@@ -80,25 +82,27 @@ def check_environment(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     dcp_dir = adobe_dcp_dir()
     dcp_count = len(list(dcp_dir.glob("*.dcp"))) if dcp_dir.is_dir() else 0
 
+    provider_info = check_provider_health(cfg)
     ollama_url = str(cfg.get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
-    default_model = str(cfg.get("default_model", "gemma4:e4b"))
-    ollama: Dict[str, Any] = {"url": ollama_url, "reachable": False, "default_model": default_model, "model_installed": False}
-    try:
-        r = requests.get(f"{ollama_url}/api/tags", timeout=3)
-        if r.ok:
-            names = [m.get("name", "") for m in (r.json().get("models") or [])]
-            ollama["reachable"] = True
-            ollama["model_installed"] = any(n == default_model or n.startswith(f"{default_model}:") for n in names)
-    except Exception:
-        pass
+    default_model = str(provider_info.get("default_model") or cfg.get("default_model", "gemma4:e4b"))
+    if provider_info["provider"] == "ollama":
+        ollama: Dict[str, Any] = {
+            "url": provider_info["base_url"],
+            "reachable": provider_info["reachable"],
+            "default_model": default_model,
+            "model_installed": provider_info["model_installed"],
+        }
+    else:
+        ollama = {"url": ollama_url, "reachable": False, "default_model": default_model, "model_installed": False}
 
     return {
         "config_source": str(DEFAULT_CONFIG_PATH if DEFAULT_CONFIG_PATH.exists() else EXAMPLE_CONFIG_PATH),
         "tools": tools,
         "adobe_dcp_dir": {"path": str(dcp_dir), "dcp_count": dcp_count},
         "u2netp_onnx": {"path": str(u2netp), "found": u2netp.exists()},
+        "provider": provider_info,
         "ollama": ollama,
-        "ready_core": bool(tools["rawtherapee_cli"]["found"] and ollama["reachable"] and ollama["model_installed"]),
+        "ready_core": bool(tools["rawtherapee_cli"]["found"] and provider_info["ready"]),
     }
 
 

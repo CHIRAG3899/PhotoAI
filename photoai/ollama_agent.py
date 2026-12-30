@@ -13,11 +13,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import requests
 from PIL import Image
 
 from .config import default_tool_paths, load_config, unload_ollama
 from .image_io import FITS_EXTS, RASTER_EXTS, RAW_EXTS, is_fits_file
+from .llm_client import apply_provider_overrides, chat_json, resolve_provider
 from .session import PhotoSession
 
 SUPPORTED_EXTS = RAW_EXTS | FITS_EXTS | RASTER_EXTS
@@ -769,43 +769,20 @@ def _chat_structured_ollama(
     temperature: float = 0.20,
     num_predict: int = 1024,
 ) -> Dict[str, Any]:
-    """
-    Grammar-constrained JSON structured call (`format=schema, think=False`) that eliminates
-    Ollama XML tool parser `arguments={}` drops and keeps multi-step Vision loops fast (3-18s).
-    """
-    url = f"{ollama_url.rstrip('/')}/api/chat"
-    work_msgs = list(messages)
-    last_raw = ""
-    for _ in range(2):
-        payload: Dict[str, Any] = {
-            "model": model,
-            "stream": False,
-            "think": False,
-            "format": schema,
-            "options": {
-                "temperature": float(temperature),
-                "num_ctx": int(cfg.get("num_ctx", 16384)),
-                "num_predict": int(num_predict),
-            },
-            "messages": work_msgs,
-        }
-        resp = requests.post(url, json=payload, timeout=180)
-        if resp.status_code == 400 and "think" in resp.text.lower():
-            payload.pop("think", None)
-            resp = requests.post(url, json=payload, timeout=180)
-        if not resp.ok:
-            raise RuntimeError(f"Ollama {resp.status_code}: {resp.text[:400]}")
-        msg = resp.json().get("message") or {}
-        last_raw = str(msg.get("content") or "").strip()
-        try:
-            parsed = json.loads(last_raw)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            pass
-        work_msgs.append({"role": "assistant", "content": last_raw})
-        work_msgs.append({"role": "user", "content": "Return strictly valid compact JSON matching the requested schema."})
-    raise RuntimeError(f"Structured JSON decode failed on {model}: {last_raw[:250]}")
+    """Structured JSON call routed through the unified local/cloud provider client."""
+    eff_cfg = dict(cfg) if cfg else {}
+    if eff_cfg.get("provider", "ollama") == "ollama" and ollama_url and not eff_cfg.get("base_url"):
+        eff_cfg["ollama_url"] = ollama_url
+    return chat_json(
+        eff_cfg,
+        messages,
+        model=model,
+        schema=schema,
+        temperature=temperature,
+        num_predict=num_predict,
+        timeout=180,
+        retries=2,
+    )
 
 
 def _sanitize_look_spec(spec: Dict[str, Any], mode: str = "normal") -> Dict[str, Any]:
@@ -1011,8 +988,11 @@ def run_ollama_edit(
     unload_model: Optional[bool] = None,
     looks_count: int = 0,
     is_stack: bool = False,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key_env: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run closed-loop Ollama vision-guided editing (and optionally generate curated creative LUT looks)."""
+    """Run closed-loop vision-guided editing (and optionally generate curated creative LUT looks)."""
     if looks_count and looks_count > 1:
         return run_ollama_looks(
             input_path=input_path,
@@ -1024,11 +1004,15 @@ def run_ollama_edit(
             ref_path=ref_path,
             unload_model=unload_model,
             is_stack=is_stack,
+            provider=provider,
+            base_url=base_url,
+            api_key_env=api_key_env,
         )
 
-    cfg = load_config()
-    chosen_model = model or cfg.get("default_model", "gemma4:e4b")
-    ollama_url = cfg.get("ollama_url", "http://127.0.0.1:11434")
+    cfg = apply_provider_overrides(load_config(), provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)
+    prov_spec = resolve_provider(cfg)
+    chosen_model = prov_spec["model"]
+    ollama_url = prov_spec["base_url"]
     steps_limit = int(max_steps or cfg.get("max_steps", 7))
 
     t0 = time.time()
@@ -1231,7 +1215,7 @@ def run_ollama_edit(
         finished_summary = "; ".join(kept) if kept else "Completed AI-calibrated RAW edit"
     saved["summary"] = finished_summary
     saved["elapsed_s"] = round(time.time() - t0, 1)
-    if unload_model is True or (unload_model is None and open_info["mode"] == "deep_sky"):
+    if prov_spec["provider"] == "ollama" and (unload_model is True or (unload_model is None and open_info["mode"] == "deep_sky")):
         unload_ollama(ollama_url, chosen_model)
     print(f"[PhotoAI] Done in {saved['elapsed_s']}s -> {saved['final_jpg']} (report: {saved['report_html']})")
     return saved
@@ -1247,6 +1231,9 @@ def run_ollama_looks(
     ref_path: str = "",
     unload_model: Optional[bool] = None,
     is_stack: bool = False,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key_env: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     4-Phase AI-Driven Randomized Multi-Look Colorist Workflow with Per-Look Audit + Remove & Redo:
@@ -1255,9 +1242,10 @@ def run_ollama_looks(
     3) Phase 3 (Per-Look Vision Audit + Remove & Redo): Inspect EVERY look individually at 760px+ side-by-side vs Foundation (`audit_look_XX.jpg`) for focus preservation & pixel quality. Any degraded/repetitive look is rejected, discarded, and replaced with a fresh random direction (up to 2 retries/slot).
     4) Phase 4 (Full-Res Export): Render only verified looks at full native resolution (quality=98 JPG, 16-bit TIFF, 33x33x33 .cube LUT, looks_sheet.jpg, looks_gallery.html).
     """
-    cfg = load_config()
-    chosen_model = model or cfg.get("default_model", "gemma4:e4b")
-    ollama_url = cfg.get("ollama_url", "http://127.0.0.1:11434")
+    cfg = apply_provider_overrides(load_config(), provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)
+    prov_spec = resolve_provider(cfg)
+    chosen_model = prov_spec["model"]
+    ollama_url = prov_spec["base_url"]
     n_looks = int(max(2, min(6, count)))
 
     t0 = time.time()
@@ -1620,7 +1608,7 @@ def run_ollama_looks(
         if not final_copy.exists() and Path(first_look["jpg_abs"]).exists():
             shutil.copy2(first_look["jpg_abs"], final_copy)
 
-    if unload_model is True or (unload_model is None and open_info["mode"] == "deep_sky"):
+    if prov_spec["provider"] == "ollama" and (unload_model is True or (unload_model is None and open_info["mode"] == "deep_sky")):
         unload_ollama(ollama_url, chosen_model)
 
     out_summary = {
@@ -1656,10 +1644,14 @@ def run_ollama_batch(
     ref_path: str = "",
     looks_count: int = 0,
     is_stack: bool = False,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key_env: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resume-safe batch folder runner using run_ollama_edit (supports --looks too)."""
-    cfg = load_config()
-    eff_model = model or cfg.get("default_model", "gemma4:e4b")
+    cfg = apply_provider_overrides(load_config(), provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)
+    prov_spec = resolve_provider(cfg)
+    eff_model = prov_spec["model"]
     in_p = Path(input_dir).resolve()
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
@@ -1683,7 +1675,7 @@ def run_ollama_batch(
     ok_n, skip_n, err_n = 0, 0, 0
     for idx, src in enumerate(files, 1):
         st = src.stat()
-        sig = hashlib.sha256(f"{src.name}:{st.st_size}:{st.st_mtime:.1f}:{prompt}:{mode}:{eff_model}:{ref_path}:{looks_count}:{is_stack}".encode()).hexdigest()[:16]
+        sig = hashlib.sha256(f"{src.name}:{st.st_size}:{st.st_mtime:.1f}:{prompt}:{mode}:{prov_spec['provider']}:{eff_model}:{ref_path}:{looks_count}:{is_stack}".encode()).hexdigest()[:16]
         prev = state["items"].get(src.name)
         if resume and prev and prev.get("sig") == sig and prev.get("status") == "ok" and Path(prev.get("output", "")).exists():
             print(f"[{idx}/{len(files)}] SKIP: {src.name}")
@@ -1694,7 +1686,7 @@ def run_ollama_batch(
             res = run_ollama_edit(
                 str(src), prompt=prompt, mode=mode, model=eff_model, max_steps=max_steps,
                 output_dir=str(out_p), ref_path=ref_path, unload_model=False, looks_count=looks_count,
-                is_stack=is_stack,
+                is_stack=is_stack, provider=prov_spec["provider"], base_url=prov_spec["base_url"], api_key_env=prov_spec["api_key_env"] or None,
             )
             out_marker = res.get("looks_gallery") or res.get("final_jpg", "")
             state["items"][src.name] = {"sig": sig, "status": "ok", "output": out_marker, "report": res.get("report_html", "")}
@@ -1706,12 +1698,19 @@ def run_ollama_batch(
         state_tmp = state_p.with_name(f".{state_p.name}.tmp")
         state_tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
         os.replace(str(state_tmp), str(state_p))
-    unload_ollama(cfg.get("ollama_url", "http://127.0.0.1:11434"), eff_model)
+    if prov_spec["provider"] == "ollama":
+        unload_ollama(prov_spec["base_url"], eff_model)
     return {"processed": ok_n, "skipped": skip_n, "failed": err_n, "out_dir": str(out_p)}
 
 
-def run_selftest() -> int:
-    """Verify neutral RawTherapee defaults, ColorLab (B&W/film .cube LUT roundtrip, audit, gallery), Siril, and Ollama."""
+def run_selftest(
+    *,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key_env: Optional[str] = None,
+) -> int:
+    """Verify neutral RawTherapee defaults, ColorLab (B&W/film .cube LUT roundtrip, audit, gallery), Siril, and configured LLM provider."""
     import tempfile
     import numpy as np
     from .astro_engine import run_siril
@@ -1720,7 +1719,8 @@ def run_selftest() -> int:
     from .image_io import save_jpg
     from .rawtherapee import default_rt_params
 
-    cfg = load_config()
+    cfg = apply_provider_overrides(load_config(), provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)
+    prov_spec = resolve_provider(cfg)
     rt_cli = find_exe(cfg, "rawtherapee_cli", "RAWTHERAPEE_CLI", [r"C:\Program Files\RawTherapee\5.13\rawtherapee-cli.exe"])
     if not rt_cli:
         raise RuntimeError("rawtherapee-cli.exe missing!")
@@ -1799,17 +1799,18 @@ def run_selftest() -> int:
                 assert out_s.shape == synth.shape and out_g.shape == synth.shape and out_lin2 is False
                 print(f"[Selftest] Siril CLI (rmgreen + ght) OK: {siril}")
 
-            model = cfg.get("default_model", "gemma4:e4b")
+            model_eff = prov_spec["model"]
             msgs: List[Dict[str, Any]] = [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": "Inspect this nightscape and choose tool photo_tone_curve with contrast_s=0.3 and shadows=0.25.", "images": [_img_b64(img_p, 384)]},
             ]
             parsed = _chat_structured_ollama(
-                cfg["ollama_url"], model, msgs, cfg, schema=_edit_step_schema("nightscape"), temperature=0.15, num_predict=400
+                prov_spec["base_url"], model_eff, msgs, cfg, schema=_edit_step_schema("nightscape"), temperature=0.15, num_predict=400
             )
-            assert parsed.get("tool") and isinstance(parsed.get("args"), dict) and len(parsed["args"]) > 0, f"Bad structured Ollama call: {parsed}"
-            print(f"[Selftest] Ollama vision+structured JSON OK ({model}): {parsed['tool']} -> {parsed['args']}")
-            unload_ollama(cfg["ollama_url"], model)
+            assert parsed.get("tool") and isinstance(parsed.get("args"), dict) and len(parsed["args"]) > 0, f"Bad structured LLM call: {parsed}"
+            print(f"[Selftest] Vision+structured JSON OK ({prov_spec['provider']}/{model_eff}): {parsed['tool']} -> {parsed['args']}")
+            if prov_spec["provider"] == "ollama":
+                unload_ollama(prov_spec["base_url"], model_eff)
         finally:
             if selftest_dir is not None:
                 shutil.rmtree(selftest_dir, ignore_errors=True)

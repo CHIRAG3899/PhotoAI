@@ -1,6 +1,6 @@
 # PhotoAI Workspace
 
-Non-destructive RAW & astrophotography pipeline for local Ollama CLI, Antigravity MCP (`photo_tools`), and VS Code Continue.
+Non-destructive RAW & astrophotography pipeline supporting local and cloud vision models (native Ollama, OpenAI-compatible `/chat/completions`, Anthropic `/v1/messages` via `photoai/llm_client.py`), Antigravity MCP (`photo_tools`), and VS Code Continue.
 
 ## Active Architecture
 1. **Default CLI Pipeline (`photoai/pipeline.py` + `photoai/layers.py` + `photoai/rawtherapee.py`)**:

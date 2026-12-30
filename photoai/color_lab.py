@@ -823,7 +823,11 @@ def _cached_starnet_starless(
     else:
         try:
             from .config import load_config, unload_ollama
-            unload_ollama(load_config().get("ollama_url", "http://127.0.0.1:11434"))
+            from .llm_client import resolve_provider
+
+            l_cfg = load_config()
+            if resolve_provider(l_cfg)["provider"] == "ollama":
+                unload_ollama(l_cfg.get("ollama_url", "http://127.0.0.1:11434"))
         except Exception:
             pass
         with tempfile.TemporaryDirectory(prefix="photoai_sn_mw_") as td:
