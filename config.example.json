@@ -1,0 +1,21 @@
+{
+  "ollama_url": "http://127.0.0.1:11434",
+  "default_model": "gemma4:e4b",
+  "num_ctx": 8192,
+  "num_predict": 4096,
+  "max_steps": 7,
+  "preview_max_side": 1280,
+  "raw_backend": "rawtherapee",
+  "tools": {
+    "rawtherapee_cli": "",
+    "siril_cli": "",
+    "starnet": ""
+  },
+  "guardrails": {
+    "normal_max_clip_pct": 3.5,
+    "normal_max_clip_jump_pct": 2.0,
+    "astro_max_clip_pct": 3.0,
+    "max_crush_jump_pct": 12.0,
+    "max_total_crush_pct": 92.0
+  }
+}

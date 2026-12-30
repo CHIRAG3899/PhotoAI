@@ -1,0 +1,11 @@
+---
+trigger: always_on
+---
+- Default CLI pipeline (`photoai/pipeline.py` + `photoai/layers.py` + `photoai/rawtherapee.py`): RawTherapee 5.13 (`WorkingProfile=ProPhoto`, matched Adobe Standard `.dcp`, disposable `AsShotNeutral` patch masking DNG 1.6 tags `52529..52531`, `LcMode=metadata` for `OpcodeList3` distortion/CA + `CAAvoidColourshift` + wide-angle `Defringing`, daylight-only `FlatFieldFromMetaData` hard-blocked on astro/`be>=2.0`/`exp>=2.0s`, `HistogramMatching=false` on nightscapes). Measures native Bayer noise (`native_nsr`) before routing conditional passes and linear-light layer masks (`hotspot_recover`, `sky_grad_nd`, `shadow_lift`, `astro_skyglow_dome`).
+- Run default pipeline: `.venv\Scripts\python.exe photoai.py <file_or_folder> --out-dir out\results [--model <tag>] [--styles 5] [--limit N] [--stack] [--with-masters] [--save-recipes]` (atomic flat `q100 4:4:4` ICC+EXIF JPGs; `1 _BEST.jpg` per astro frame, `5` scene-grounded styles per normal frame).
+- Utility subcommands: `reexport <recipe.json>`, `picker <out_dir>`, `stack <burst_dir> --out <master.fits>`, `doctor`. Tests: `.venv\Scripts\python.exe -m unittest discover -s tests -v`.
+- Interactive MCP server: `photo_tools` (`photoai/mcp_server.py` + `photoai/session.py`) includes `photo_analyze_zones` and `photo_apply_layer` alongside legacy `photo_open` / `photo_set_raw` / `photo_create_looks` / `photo_save`.
+- Never overwrite or delete user photos (`norm/`, `astro/`, `Edited/`).
+- Reserve `photo_astro_process` (Siril 1.4.6 / StarNet2) for deep-sky linear FITS/pure-sky stacks; keep `chroma_denoise <= 20` on stars and `Median=true, MethodMed=ab` (chroma-only) for nightscapes with terrain.
+- Avoid flat uniform color-tint overlays: sculpt looks with luminosity-blended highlight recovery, `photo_calibrate_primaries`, `photo_hsl_color`, `photo_color_grade`, and clean neutral whites.
+- Never hardcode personal user paths (`C:\Users\<name>\...`) — use `photoai.config.default_tool_paths()`.

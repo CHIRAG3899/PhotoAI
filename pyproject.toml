@@ -1,0 +1,28 @@
+[project]
+name = "photoai"
+version = "0.1.0"
+description = "Adaptive non-destructive RAW and nightscape photo pipeline powered by RawTherapee 5.13, StarNet2, linear-light layer masking, and local Ollama vision models."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+  "astropy>=8.0.0",
+  "mcp>=2.4.0",
+  "numpy>=2.0.0",
+  "pillow>=12.0.0",
+  "rawpy>=0.24.0",
+  "requests>=2.32.0",
+  "tifffile>=2025.0.0",
+]
+
+[project.optional-dependencies]
+semantic = ["onnxruntime>=1.20.0"]
+dev = ["ruff>=0.8.0"]
+
+[tool.ruff]
+line-length = 128
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501", "E741"]
