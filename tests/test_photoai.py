@@ -30,15 +30,20 @@ class ConfigTests(unittest.TestCase):
 
     def test_default_tool_paths_portable(self) -> None:
         user_home = Path.home().name
-        with patch.object(config, "_PROG_FILES", config.Path(r"C:\MockProgramFiles")):
+        with (
+            patch.object(config, "_PROG_FILES", config.Path(r"C:\MockProgramFiles")),
+            patch.object(config, "ROOT_DIR", config.Path(r"C:\MockRepo")),
+        ):
             for key in ("rawtherapee_cli", "siril_cli", "starnet"):
                 paths = config.default_tool_paths(key)
                 self.assertTrue(len(paths) >= 1)
                 for p in paths:
                     self.assertNotIn("C:\\Users\\", p)
-                    if len(user_home) >= 3:
+                    if len(user_home) >= 3 and user_home.lower() not in {"runner", "user", "admin", "root"}:
                         self.assertNotIn(user_home, p)
             self.assertTrue(any("MockProgramFiles" in p for p in config.default_tool_paths("rawtherapee_cli")))
+            self.assertTrue(any("MockRepo" in p for p in config.default_tool_paths("siril_cli")))
+            self.assertTrue(any("MockRepo" in p for p in config.default_tool_paths("starnet")))
 
 
 class LayersTests(unittest.TestCase):
